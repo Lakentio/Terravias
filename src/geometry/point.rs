@@ -1,6 +1,6 @@
 use glam::DVec2;
 use serde::{Deserialize, Serialize};
-use std::ops::{Add, Mul, Sub};
+use std::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
 
 /// Ponto 2D em coordenadas do mundo expressas em metros (`f64`),
 /// preservando precisão independente da resolução da tela.
@@ -90,7 +90,6 @@ impl Point2D {
 
 impl Add for Point2D {
     type Output = Self;
-
     #[inline]
     fn add(self, rhs: Self) -> Self::Output {
         Self::new(self.x + rhs.x, self.y + rhs.y)
@@ -99,7 +98,6 @@ impl Add for Point2D {
 
 impl Sub for Point2D {
     type Output = Self;
-
     #[inline]
     fn sub(self, rhs: Self) -> Self::Output {
         Self::new(self.x - rhs.x, self.y - rhs.y)
@@ -108,10 +106,41 @@ impl Sub for Point2D {
 
 impl Mul<f64> for Point2D {
     type Output = Self;
-
     #[inline]
     fn mul(self, rhs: f64) -> Self::Output {
         Self::new(self.x * rhs, self.y * rhs)
+    }
+}
+
+impl Div<f64> for Point2D {
+    type Output = Self;
+    #[inline]
+    fn div(self, rhs: f64) -> Self::Output {
+        Self::new(self.x / rhs, self.y / rhs)
+    }
+}
+
+impl Neg for Point2D {
+    type Output = Self;
+    #[inline]
+    fn neg(self) -> Self::Output {
+        Self::new(-self.x, -self.y)
+    }
+}
+
+impl AddAssign for Point2D {
+    #[inline]
+    fn add_assign(&mut self, rhs: Self) {
+        self.x += rhs.x;
+        self.y += rhs.y;
+    }
+}
+
+impl SubAssign for Point2D {
+    #[inline]
+    fn sub_assign(&mut self, rhs: Self) {
+        self.x -= rhs.x;
+        self.y -= rhs.y;
     }
 }
 
@@ -137,22 +166,14 @@ impl Aabb2D {
     {
         let mut iter = points.into_iter();
         let first = iter.next()?;
-        let mut min_x = first.x;
-        let mut min_y = first.y;
-        let mut max_x = first.x;
-        let mut max_y = first.y;
-
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (first.x, first.y, first.x, first.y);
         for p in iter {
             min_x = min_x.min(p.x);
             min_y = min_y.min(p.y);
             max_x = max_x.max(p.x);
             max_y = max_y.max(p.y);
         }
-
-        Some(Self {
-            min: Point2D::new(min_x, min_y),
-            max: Point2D::new(max_x, max_y),
-        })
+        Some(Self { min: Point2D::new(min_x, min_y), max: Point2D::new(max_x, max_y) })
     }
 
     #[inline]
@@ -178,10 +199,7 @@ impl Aabb2D {
 
     #[inline]
     pub fn center(&self) -> Point2D {
-        Point2D::new(
-            (self.min.x + self.max.x) * 0.5,
-            (self.min.y + self.max.y) * 0.5,
-        )
+        Point2D::new((self.min.x + self.max.x) * 0.5, (self.min.y + self.max.y) * 0.5)
     }
 
     #[inline]
