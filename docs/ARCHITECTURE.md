@@ -9,29 +9,26 @@ Este documento descreve a organização dos módulos em `src/` e as fronteiras d
 ```text
 +-------------------------------------------------------+
 |                   Application Layer                   |
-|        (janela, loop de eventos, input, UI egui)      |
+|   (janela, loop de eventos, UI egui, Editor/History)  |
 +---------------------------+---------------------------+
                             |
             +---------------+---------------+
             v                               v
 +-----------------------+       +-----------------------+
 |   Rendering Engine    |       | Infrastructure/World/ |
-| (câmera, camadas,     |       |   Building Engines    |
-|  tesselação GPU, HUD) |       | (dados lógicos/topol.)|
+| (câmera, tesselação,  |       |  Building/Topology    |
+|  cache, wgpu, overlay)|       | (dados lógicos/topol.)|
 +-----------+-----------+       +-----------+-----------+
             |                               |
             +---------------+---------------+
                             v
             +-------------------------------+
             |   Geometry & Spatial Engines  |
-            |  (pontos f64, Bézier, polígonos|
-            |   interseções, índices esp.)  |
             +---------------+---------------+
                             |
                             v
             +-------------------------------+
             |          Data Engine          |
-            |  (serialização, save/load)    |
             +-------------------------------+
 ```
 
@@ -40,34 +37,51 @@ Este documento descreve a organização dos módulos em `src/` e as fronteiras d
 ## Descrição dos módulos (`src/`)
 
 ### `application/`
-- `app.rs`: ciclo de vida da aplicação, integração `winit` + `egui` + renderizador, ferramentas ativas e estado de edição do protótipo.
-- `input.rs`: rastreamento de teclado/mouse, atalhos de câmera (pan/zoom), cliques e arraste de nós.
+- `app.rs`: ciclo de vida (`winit` + `egui` + renderizador), tradução de eventos em ações do editor, overlays e agendamento de quadros sob demanda.
+- `editor.rs`: ferramentas (selecionar/desenhar), seleção, arraste de nós/alças, snap, propriedades e histórico — **sem dependência de janela/GPU** (testável).
+- `input.rs`: estado de mouse/teclado, detecção de duplo clique.
+- `ui.rs`: barra de ferramentas, painel de propriedades, camadas, rótulos de vias, barra de escala, status.
+- `demo.rs`: cena de demonstração determinística (lago, rio, zonas, edificações, vias).
+
+### `edit/`
+- `history.rs`: undo/redo por comandos (`AddRoad`, `RemoveRoad`, `ReplaceRoad`) com snapshots das vias afetadas.
+
+### `topology/`
+- `junctions.rs`: grafo topológico **derivado**: detecta cruzamentos, T e conexões ponta-a-ponta respeitando níveis verticais.
 
 ### `geometry/`
-- `point.rs`: `Point2D` em `f64` (coordenadas reais do mundo em metros), operações vetoriais básicas e bounding boxes (`Aabb2D`).
-- `curve.rs`: segmentos lineares e curvas cúbicas de Bézier (`CubicBezier2D`), avaliação, derivadas, tangentes, amostragem e comprimento aproximado.
-- `polygon.rs`: polígonos vetoriais com contorno externo e furos, cálculo de área e teste de ponto interno.
-- `intersection.rs`: interseções segmento-segmento, distância ponto-segmento e projeção em curvas.
+- `point.rs`: `Point2D` em `f64` (metros), operadores vetoriais e `Aabb2D`.
+- `curve.rs`: segmentos e Bézier cúbica (avaliação, divisão De Casteljau, amostragem adaptativa, ponto mais próximo).
+- `polygon.rs`: polígonos com furos, área, ponto interno.
+- `intersection.rs`: interseções segmento-segmento com tolerância relativa e distância ponto-segmento.
 
 ### `rendering/`
-- `camera.rs`: câmera 2D ortográfica em `f64` com transformação mundo ↔ tela e zoom contínuo centrado no cursor.
-- `viewport.rs`: dimensões físicas/lógicas da janela e fator de escala DPI.
-- `layers.rs`: modos de visualização e visibilidade das camadas cartográficas.
-- `renderer.rs`: pipeline `wgpu` para geometria vetorial 2D (tesselada via `lyon`), seleção automática/segura de adaptador para GPUs antigas e integração com `egui-wgpu`.
+- `camera.rs`, `viewport.rs`, `layers.rs`: câmera `f64`, dimensões/DPI, modos e camadas.
+- `tessellate.rs`: `lyon` → `MeshData` em espaço local (vias em 3 camadas, polígonos, traços).
+- `tess_cache.rs`: cache `RoadMeshCache<M>` por (via, LOD) + offset câmera-relativo em `f64`.
+- `overlay.rs`: geometria dinâmica (grade de escala, alças, pré-visualização) reutilizando buffers.
+- `renderer.rs` + `shader.wgsl`: pipeline `wgpu` (downlevel), uniform dinâmico, integração `egui-wgpu`.
+- `vertex.rs`: `Vertex`, `MeshData` e teste de validação do shader.
 
 ### `infrastructure/`
-- `roads.rs`: entidades de via (`Road`, `RoadNode`, `RoadCategory`, propriedades configuráveis, edição de nós e handles de Bézier).
-- `intersections.rs`: estruturas iniciais para interseções topológicas e conectividade entre vias.
-- `railways.rs`: reservado para infraestrutura ferroviária (Fase 6).
+- `roads.rs`: `Road`, `RoadNode` (com `level`), `RoadNetwork`, propriedades e edição de nós/alças.
+- `cross_section.rs`: seção transversal derivada das propriedades (faixas, ciclofaixas, canteiro, calçadas).
+- `intersections.rs`: estruturas de interseção topológica (Fase 3).
+- `railways.rs`: reservado (Fase 6).
 
 ### `spatial/`
-- `index.rs`: consultas espaciais e indexação por região/AABB (Fase 7 / otimização).
+- `index.rs`: consultas por AABB (evolui para R-tree na Fase 7).
 
-### `world/`
-- `generator.rs`, `terrain.rs`, `rivers.rs`, `lakes.rs`: geração procedural determinística por seed e representação geográfica (Fase 4).
+### `world/`, `buildings/`, `data/`
+- Geografia (rios, lagos, terreno, seed), pegadas/lotes/zoneamento e persistência RON versionada.
 
-### `buildings/`
-- `building.rs`, `parcels.rs`, `zoning.rs`: pegadas geométricas de edificações, lotes e zoneamento poligonal livre (Fase 5).
+---
 
-### `data/`
-- `serialization.rs`, `world_file.rs`: persistência e versionamento de mundos em RON/JSON (Fase 7).
+## Executando
+
+```bash
+cargo run --release
+TERRAVIAS_BACKEND=gl cargo run --release     # força OpenGL (útil na HD 2500)
+TERRAVIAS_VSYNC=0 cargo run --release         # sem vsync (medir desempenho)
+RUST_LOG=debug cargo run                      # logs detalhados
+```
