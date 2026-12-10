@@ -1,3 +1,4 @@
+use super::cross_section::{CrossSection, CrossSectionParams, LaneDirection};
 use crate::geometry::{Aabb2D, CubicBezier2D, Point2D};
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +66,9 @@ impl RoadCategory {
         }
     }
 
+    /// Largura da pista (sem calçadas) em metros.
+    /// Ordem coerente com o número de faixas: Highway (4 faixas de rodovia) e Expressway (6)
+    /// são mais largas que Avenue/Arterial (4 urbanas).
     pub fn default_width_meters(&self) -> f64 {
         match self {
             Self::Cycleway => 3.0,
@@ -75,9 +79,9 @@ impl RoadCategory {
             Self::Collector => 10.5,
             Self::Avenue => 16.0,
             Self::Arterial => 18.0,
+            Self::Highway => 21.0,
             Self::Boulevard => 24.0,
-            Self::Highway => 15.0,
-            Self::Expressway => 22.0,
+            Self::Expressway => 26.0,
             Self::Custom(_) => 9.0,
         }
     }
@@ -174,6 +178,11 @@ pub struct RoadNode {
     pub handle_out: Option<Point2D>,
     /// Quando verdadeiro, manter alças alinhadas (continuidade G1).
     pub smooth: bool,
+    /// Nível vertical do nó: 0 = solo, >0 = viaduto/elevado, <0 = túnel/subterrâneo.
+    /// Vias só formam interseção no mesmo nível; níveis diferentes = cruzamento em desnível.
+    /// `serde(default)` mantém compatibilidade com saves do formato v1 (sem este campo).
+    #[serde(default)]
+    pub level: i8,
 }
 
 impl RoadNode {
@@ -184,6 +193,7 @@ impl RoadNode {
             handle_in: None,
             handle_out: None,
             smooth: true,
+            level: 0,
         }
     }
 
@@ -197,6 +207,8 @@ impl RoadNode {
 }
 
 /// Propriedades lógicas e configuráveis de uma via.
+/// `width_meters` é a largura da **pista** (sem calçadas); a seção transversal completa
+/// é derivada por [`RoadProperties::cross_section`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoadProperties {
     pub name: String,
@@ -235,6 +247,27 @@ impl RoadProperties {
             has_median,
         }
     }
+
+    /// Seção transversal derivada das propriedades (faixas, ciclofaixas, canteiro, calçadas).
+    pub fn cross_section(&self) -> CrossSection {
+        CrossSection::derive(&CrossSectionParams {
+            carriageway_width: self.width_meters,
+            travel_lanes: self.lanes,
+            one_way: match self.directionality {
+                Directionality::TwoWay => None,
+                Directionality::OneWayForward => Some(LaneDirection::Forward),
+                Directionality::OneWayBackward => Some(LaneDirection::Backward),
+            },
+            sidewalks: self.has_sidewalks,
+            bike_lanes: self.has_bike_lanes,
+            median: self.has_median,
+        })
+    }
+
+    /// Largura total ocupada pela via, incluindo calçadas (para colisão e bounding box).
+    pub fn total_width_meters(&self) -> f64 {
+        self.cross_section().total_width().max(self.width_meters)
+    }
 }
 
 /// Entidade viária composta por nós ordenados e propriedades independentes da renderização.
@@ -247,11 +280,7 @@ pub struct Road {
 
 impl Road {
     pub fn new(id: RoadId, nodes: Vec<RoadNode>, properties: RoadProperties) -> Self {
-        Self {
-            id,
-            nodes,
-            properties,
-        }
+        Self { id, nodes, properties }
     }
 
     pub fn segment_count(&self) -> usize {
@@ -266,14 +295,17 @@ impl Road {
         let p3 = b.position;
         let chord = p3 - p0;
 
-        let p1 = a
-            .world_handle_out()
-            .unwrap_or_else(|| p0 + chord * (1.0 / 3.0));
-        let p2 = b
-            .world_handle_in()
-            .unwrap_or_else(|| p0 + chord * (2.0 / 3.0));
+        let p1 = a.world_handle_out().unwrap_or_else(|| p0 + chord * (1.0 / 3.0));
+        let p2 = b.world_handle_in().unwrap_or_else(|| p0 + chord * (2.0 / 3.0));
 
         Some(CubicBezier2D::new(p0, p1, p2, p3))
+    }
+
+    /// Nível vertical em um ponto do segmento `seg_idx` no parâmetro `t`
+    /// (nível do nó mais próximo; a transição de rampa fica para a Fase 6).
+    pub fn level_at(&self, seg_idx: usize, t: f64) -> i8 {
+        let idx = if t < 0.5 { seg_idx } else { seg_idx + 1 };
+        self.nodes.get(idx).map(|n| n.level).unwrap_or(0)
     }
 
     /// Amostra a linha central contínua de toda a via respeitando a tolerância em metros.
@@ -318,10 +350,10 @@ impl Road {
                 pts.push(h_out);
             }
         }
-        Aabb2D::from_points(pts).map(|b| b.expand(self.properties.width_meters * 0.5))
+        Aabb2D::from_points(pts).map(|b| b.expand(self.properties.total_width_meters() * 0.5))
     }
 
-    /// Calcula tangentes Catmull-Rom suaves para todos os nós internos da via.
+    /// Calcula tangentes Catmull-Rom suaves para todos os nós da via.
     pub fn apply_smooth_tangents(&mut self, tension: f64) {
         let count = self.nodes.len();
         if count < 2 {
@@ -330,35 +362,29 @@ impl Road {
         let factor = tension.clamp(0.05, 0.5);
 
         for i in 0..count {
-            let p_prev = if i == 0 {
-                self.nodes[0].position
-            } else {
-                self.nodes[i - 1].position
-            };
+            let p_prev = self.nodes[i.saturating_sub(1)].position;
             let p_curr = self.nodes[i].position;
-            let p_next = if i + 1 >= count {
-                self.nodes[count - 1].position
-            } else {
-                self.nodes[i + 1].position
-            };
+            let p_next = self.nodes[(i + 1).min(count - 1)].position;
 
-            let dir = p_next - p_prev;
             if i == 0 {
-                let d_next = (p_next - p_curr) * factor;
                 self.nodes[i].handle_in = None;
-                self.nodes[i].handle_out = Some(d_next);
+                self.nodes[i].handle_out = Some((p_next - p_curr) * factor);
             } else if i + 1 == count {
-                let d_prev = (p_prev - p_curr) * factor;
-                self.nodes[i].handle_in = Some(d_prev);
+                self.nodes[i].handle_in = Some((p_prev - p_curr) * factor);
                 self.nodes[i].handle_out = None;
             } else {
                 let dist_prev = p_curr.distance_to(p_prev);
                 let dist_next = p_curr.distance_to(p_next);
-                if let Some(unit) = dir.normalized() {
+                if let Some(unit) = (p_next - p_prev).normalized() {
                     self.nodes[i].handle_in = Some(unit * (-dist_prev * factor));
                     self.nodes[i].handle_out = Some(unit * (dist_next * factor));
-                    self.nodes[i].smooth = true;
+                } else {
+                    // Retorno ao mesmo ponto (p_prev == p_next): sem direção definida,
+                    // remove alças antigas em vez de deixá-las obsoletas.
+                    self.nodes[i].handle_in = None;
+                    self.nodes[i].handle_out = None;
                 }
+                self.nodes[i].smooth = true;
             }
         }
     }
@@ -379,20 +405,25 @@ impl Road {
 }
 
 /// Gerencia o conjunto de vias e operações de criação e edição geométrica.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// Os contadores de ID são monotônicos: IDs nunca são reutilizados, nem após undo
+/// (desfazer uma criação remove a via, mas o próximo ID continua à frente).
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoadNetwork {
     roads: Vec<Road>,
     next_road_id: u64,
     next_node_id: u64,
 }
 
+impl Default for RoadNetwork {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RoadNetwork {
     pub fn new() -> Self {
-        Self {
-            roads: Vec::new(),
-            next_road_id: 1,
-            next_node_id: 1,
-        }
+        Self { roads: Vec::new(), next_road_id: 1, next_node_id: 1 }
     }
 
     pub fn roads(&self) -> &[Road] {
@@ -445,6 +476,29 @@ impl RoadNetwork {
         Some(id)
     }
 
+    /// Reinsere uma via completa (usado por undo/redo). Garante que os contadores de ID
+    /// continuem à frente dos IDs presentes na via.
+    pub fn insert_road_at(&mut self, index: usize, road: Road) {
+        self.next_road_id = self.next_road_id.max(road.id.0 + 1);
+        for n in &road.nodes {
+            self.next_node_id = self.next_node_id.max(n.id.0 + 1);
+        }
+        let index = index.min(self.roads.len());
+        self.roads.insert(index, road);
+    }
+
+    /// Remove e devolve a via junto com sua posição original (para desfazer a remoção).
+    pub fn take_road(&mut self, id: RoadId) -> Option<(usize, Road)> {
+        let pos = self.roads.iter().position(|r| r.id == id)?;
+        Some((pos, self.roads.remove(pos)))
+    }
+
+    /// Substitui a via de mesmo ID, devolvendo a versão anterior.
+    pub fn replace_road(&mut self, road: Road) -> Option<Road> {
+        let slot = self.roads.iter_mut().find(|r| r.id == road.id)?;
+        Some(std::mem::replace(slot, road))
+    }
+
     pub fn find_road(&self, id: RoadId) -> Option<&Road> {
         self.roads.iter().find(|r| r.id == id)
     }
@@ -454,9 +508,7 @@ impl RoadNetwork {
     }
 
     pub fn remove_road(&mut self, id: RoadId) -> bool {
-        let before = self.roads.len();
-        self.roads.retain(|r| r.id != id);
-        self.roads.len() != before
+        self.take_road(id).is_some()
     }
 
     /// Testa colisão com qualquer nó de controle existente dentro do raio `max_dist_meters`.
@@ -534,8 +586,8 @@ impl RoadNetwork {
         true
     }
 
-    /// Move uma alça Bézier em coordenadas do mundo; se o nó estiver em modo `smooth`,
-    /// alinha automaticamente a alça oposta mantendo sua magnitude.
+    /// Move uma alça Bézier em coordenadas do mundo; se o nó estiver em modo `smooth`
+    /// e existir a alça oposta, alinha-a (G1) mantendo sua magnitude.
     pub fn move_handle(
         &mut self,
         road_id: RoadId,
@@ -551,36 +603,17 @@ impl RoadNetwork {
         };
 
         let offset = world_handle_pos - node.position;
-        match kind {
-            HandleKind::In => {
-                node.handle_in = Some(offset);
-                if node.smooth {
-                    if let Some(unit) = offset.normalized() {
-                        let opposite_len = node
-                            .handle_out
-                            .map(|h| h.length())
-                            .filter(|&len| len > 1e-6)
-                            .unwrap_or_else(|| offset.length());
-                        if node.handle_out.is_some() {
-                            node.handle_out = Some(unit * (-opposite_len));
-                        }
-                    }
-                }
-            }
-            HandleKind::Out => {
-                node.handle_out = Some(offset);
-                if node.smooth {
-                    if let Some(unit) = offset.normalized() {
-                        let opposite_len = node
-                            .handle_in
-                            .map(|h| h.length())
-                            .filter(|&len| len > 1e-6)
-                            .unwrap_or_else(|| offset.length());
-                        if node.handle_in.is_some() {
-                            node.handle_in = Some(unit * (-opposite_len));
-                        }
-                    }
-                }
+        let smooth = node.smooth;
+        let (own, opposite) = match kind {
+            HandleKind::In => (&mut node.handle_in, &mut node.handle_out),
+            HandleKind::Out => (&mut node.handle_out, &mut node.handle_in),
+        };
+        *own = Some(offset);
+        if smooth {
+            if let (Some(unit), Some(opp)) = (offset.normalized(), *opposite) {
+                let len = opp.length();
+                let len = if len > 1e-6 { len } else { offset.length() };
+                *opposite = Some(unit * -len);
             }
         }
         true
@@ -588,14 +621,17 @@ impl RoadNetwork {
 
     /// Insere um novo nó no segmento `seg_idx` no parâmetro `t`, preservando exatamente
     /// a geometria da curva Bézier por subdivisão de De Casteljau.
+    /// Valida antes de alocar o ID, para não queimar IDs em caso de falha.
     pub fn insert_node_on_road(&mut self, road_id: RoadId, seg_idx: usize, t: f64) -> Option<usize> {
         let t_clamped = t.clamp(0.05, 0.95);
+        let curve = self.find_road(road_id)?.segment_curve(seg_idx)?;
         let new_id = self.alloc_node_id();
         let road = self.find_road_mut(road_id)?;
-        let curve = road.segment_curve(seg_idx)?;
         let (left, right) = curve.split(t_clamped);
 
         let insert_pos = left.p3;
+        // O novo nó herda o nível do nó mais próximo do ponto de inserção.
+        let level = road.level_at(seg_idx, t_clamped);
         road.nodes[seg_idx].handle_out = Some(left.p1 - left.p0);
         road.nodes[seg_idx + 1].handle_in = Some(right.p2 - right.p3);
 
@@ -605,6 +641,7 @@ impl RoadNetwork {
             handle_in: Some(left.p2 - insert_pos),
             handle_out: Some(right.p1 - insert_pos),
             smooth: true,
+            level,
         };
 
         let new_index = seg_idx + 1;
@@ -625,5 +662,134 @@ impl RoadNetwork {
             self.roads.remove(pos);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(x: f64, y: f64) -> Point2D {
+        Point2D::new(x, y)
+    }
+
+    fn props() -> RoadProperties {
+        RoadProperties::from_category("Teste", RoadCategory::Avenue)
+    }
+
+    #[test]
+    fn default_network_starts_ids_at_one() {
+        let mut net = RoadNetwork::default();
+        let id = net.add_road_from_positions(&[p(0.0, 0.0), p(10.0, 0.0)], props(), false).unwrap();
+        assert_eq!(id, RoadId(1));
+        assert_eq!(net.roads()[0].nodes[0].id, NodeId(1));
+    }
+
+    #[test]
+    fn highway_is_wider_than_arterial() {
+        assert!(RoadCategory::Highway.default_width_meters() > RoadCategory::Arterial.default_width_meters());
+        assert!(RoadCategory::Expressway.default_width_meters() > RoadCategory::Highway.default_width_meters());
+    }
+
+    #[test]
+    fn insert_node_preserves_curve_shape() {
+        let mut net = RoadNetwork::new();
+        let id = net
+            .add_road_from_positions(&[p(0.0, 0.0), p(100.0, 50.0), p(200.0, 0.0)], props(), true)
+            .unwrap();
+        let before = net.find_road(id).unwrap().sample_centerline(0.01);
+        net.insert_node_on_road(id, 0, 0.4).unwrap();
+        let road = net.find_road(id).unwrap();
+        assert_eq!(road.nodes.len(), 4);
+        // Todo ponto da curva original deve estar sobre a nova curva (distância ~0).
+        for pt in before.iter().step_by(5) {
+            let (_, _, d) = road.closest_point(*pt).map(|(a, b, c, d)| (a, (b, c), d)).unwrap();
+            assert!(d < 0.05, "desvio {d} m após inserir nó");
+        }
+    }
+
+    #[test]
+    fn failed_insert_does_not_burn_node_ids() {
+        let mut net = RoadNetwork::new();
+        let id = net.add_road_from_positions(&[p(0.0, 0.0), p(10.0, 0.0)], props(), false).unwrap();
+        assert!(net.insert_node_on_road(id, 5, 0.5).is_none());
+        assert!(net.insert_node_on_road(RoadId(99), 0, 0.5).is_none());
+        assert_eq!(net.alloc_node_id(), NodeId(3)); // só os 2 nós iniciais foram usados
+    }
+
+    #[test]
+    fn inserted_node_inherits_level() {
+        let mut net = RoadNetwork::new();
+        let id = net.add_road_from_positions(&[p(0.0, 0.0), p(100.0, 0.0)], props(), false).unwrap();
+        for n in &mut net.find_road_mut(id).unwrap().nodes {
+            n.level = 1;
+        }
+        let idx = net.insert_node_on_road(id, 0, 0.5).unwrap();
+        assert_eq!(net.find_road(id).unwrap().nodes[idx].level, 1);
+    }
+
+    #[test]
+    fn move_handle_aligns_opposite_when_smooth() {
+        let mut net = RoadNetwork::new();
+        let id = net
+            .add_road_from_positions(&[p(0.0, 0.0), p(100.0, 0.0), p(200.0, 0.0)], props(), true)
+            .unwrap();
+        let opp_len = net.find_road(id).unwrap().nodes[1].handle_out.unwrap().length();
+        assert!(net.move_handle(id, 1, HandleKind::In, p(100.0, 30.0) + p(0.0, 0.0)));
+        let node = &net.find_road(id).unwrap().nodes[1];
+        let hin = node.handle_in.unwrap();
+        let hout = node.handle_out.unwrap();
+        // alças opostas (anti-paralelas) e magnitude da oposta preservada
+        assert!(hin.perp_dot(hout).abs() < 1e-9);
+        assert!(hin.dot(hout) < 0.0);
+        assert!((hout.length() - opp_len).abs() < 1e-9);
+    }
+
+    #[test]
+    fn move_handle_without_opposite_does_not_invent_one() {
+        let mut net = RoadNetwork::new();
+        let id = net.add_road_from_positions(&[p(0.0, 0.0), p(100.0, 0.0)], props(), false).unwrap();
+        assert!(net.move_handle(id, 0, HandleKind::Out, p(10.0, 10.0)));
+        assert!(net.find_road(id).unwrap().nodes[0].handle_in.is_none());
+    }
+
+    #[test]
+    fn smooth_tangents_clear_stale_handles_on_u_turn() {
+        let mut net = RoadNetwork::new();
+        let id = net
+            .add_road_from_positions(&[p(0.0, 0.0), p(50.0, 0.0), p(0.0, 0.0)], props(), false)
+            .unwrap();
+        let road = net.find_road_mut(id).unwrap();
+        road.nodes[1].handle_in = Some(p(-5.0, 0.0));
+        road.nodes[1].handle_out = Some(p(5.0, 0.0));
+        road.apply_smooth_tangents(0.3);
+        assert!(road.nodes[1].handle_in.is_none() && road.nodes[1].handle_out.is_none());
+    }
+
+    #[test]
+    fn take_and_insert_road_roundtrip() {
+        let mut net = RoadNetwork::new();
+        let a = net.add_road_from_positions(&[p(0.0, 0.0), p(10.0, 0.0)], props(), false).unwrap();
+        let b = net.add_road_from_positions(&[p(0.0, 5.0), p(10.0, 5.0)], props(), false).unwrap();
+        let (idx, road) = net.take_road(a).unwrap();
+        assert_eq!(idx, 0);
+        net.insert_road_at(idx, road);
+        assert_eq!(net.roads()[0].id, a);
+        assert_eq!(net.roads()[1].id, b);
+    }
+
+    #[test]
+    fn v1_save_without_level_still_deserializes() {
+        let ron_src = "(id:(1),position:(x:1.0,y:2.0),handle_in:None,handle_out:None,smooth:true)";
+        let node: RoadNode = ron::from_str(ron_src).unwrap();
+        assert_eq!(node.level, 0);
+    }
+
+    #[test]
+    fn cross_section_consistent_with_properties() {
+        let pr = props();
+        let cs = pr.cross_section();
+        assert_eq!(cs.travel_lane_count(), pr.lanes as usize);
+        assert!((cs.carriageway_width() - pr.width_meters).abs() < 1e-9);
     }
 }
