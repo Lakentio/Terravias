@@ -101,7 +101,7 @@ pub fn draw_ui(
             });
             ui.add_space(8.0);
             egui::CollapsingHeader::new("Atalhos").show(ui, |ui| {
-                ui.label("V selecionar · R desenhar\nClique: ponto · Enter/botão direito: concluir\nEsc: cancelar · Del: remover nó · Shift+Del: remover via\nDuplo clique na via: inserir nó\nBotão do meio / Espaço+arrastar: mover mapa\nRoda: zoom no cursor\nCtrl+Z / Ctrl+Y: desfazer / refazer\nAlt: desativa o snap · G: grade · Home: início");
+                ui.label("V selecionar · R desenhar\nClique: ponto · Enter/botão direito: concluir\nEsc: cancelar · Del: remover nó · Shift+Del: remover via\nDuplo clique na via: inserir nó\nBotão do meio / Espaço+arrastar: mover mapa\nRoda: zoom no cursor · +/- ou PgUp/PgDn: zoom\nCtrl+Z / Ctrl+Y: desfazer / refazer\nAlt: desativa o snap · G: grade · Home: início");
             });
             egui::CollapsingHeader::new("Gráficos").show(ui, |ui| {
                 ui.label(format!("Adaptador: {}", info.gpu.adapter_name));

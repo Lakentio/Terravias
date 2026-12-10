@@ -251,6 +251,12 @@ impl State {
         }
     }
 
+    fn zoom_step(&mut self, direction: i32) {
+        let factor = 1.18f64.powi(direction);
+        self.camera
+            .zoom_at_screen_point(factor, self.input.cursor_px, &self.viewport);
+    }
+
     fn on_key(&mut self, key: &Key) {
         let ctrl = self.input.ctrl();
         match key {
@@ -258,8 +264,12 @@ impl State {
                 self.editor.finish_draw();
             }
             Key::Named(NamedKey::Escape) => self.editor.cancel(),
-            Key::Named(NamedKey::Delete) | Key::Named(NamedKey::Backspace) => self.editor.delete_selection(self.input.shift()),
+            Key::Named(NamedKey::Delete) | Key::Named(NamedKey::Backspace) => {
+                self.editor.delete_selection(self.input.shift())
+            }
             Key::Named(NamedKey::Home) => self.camera = Camera2D::new(Point2D::ZERO, 0.8),
+            Key::Named(NamedKey::PageUp) => self.zoom_step(1),
+            Key::Named(NamedKey::PageDown) => self.zoom_step(-1),
             Key::Character(c) => match c.to_lowercase().as_str() {
                 "z" if ctrl && self.input.shift() => self.editor.redo(),
                 "z" if ctrl => self.editor.undo(),
@@ -267,6 +277,8 @@ impl State {
                 "v" if !ctrl => self.editor.set_tool(Tool::Select),
                 "r" if !ctrl => self.editor.set_tool(Tool::DrawRoad),
                 "g" if !ctrl => self.layers.reference_scale_grid = !self.layers.reference_scale_grid,
+                "+" | "=" => self.zoom_step(1),
+                "-" | "_" => self.zoom_step(-1),
                 _ => {}
             },
             _ => {}
